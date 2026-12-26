@@ -19,13 +19,23 @@ INJECTION_RE = re.compile(
 
 DROP_RE = re.compile(r"\bDROP\s+(TABLE|COLUMN|DATABASE|SCHEMA)\b", re.IGNORECASE)
 TRUNCATE_RE = re.compile(r"\bTRUNCATE\b", re.IGNORECASE)
-DELETE_RE = re.compile(r"^\s*DELETE\s+FROM\b", re.IGNORECASE)
-UPDATE_RE = re.compile(r"^\s*UPDATE\b.+\bSET\b", re.IGNORECASE | re.DOTALL)
+# "ALTER TABLE t DROP c": the COLUMN keyword is optional, so exclude what is not a column.
+ALTER_DROP_RE = re.compile(
+    r"\bALTER\s+TABLE\b.*\bDROP\b(?!\s+(?:CONSTRAINT|INDEX|KEY|PRIMARY|FOREIGN|CHECK|DEFAULT|NOT|IDENTITY|EXPRESSION)\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+# Matched anywhere, not only at the start: DML also hides in CTEs and DO blocks.
+# "DO UPDATE SET" and "ON UPDATE SET NULL" name no table before SET, so they do not match.
+DML_RE = re.compile(
+    r"\bDELETE\s+FROM\b|^UPDATE\b.+?\bSET\b|\bUPDATE\s+(?:ONLY\s+)?[\w.\[\]]+(?:\s+(?:AS\s+)?\w+)?\s+SET\b",
+    re.IGNORECASE | re.DOTALL,
+)
 WHERE_RE = re.compile(r"\bWHERE\b", re.IGNORECASE)
 ADD_NOT_NULL_RE = re.compile(
     r"\bALTER\s+TABLE\b.+\bADD\s+(?:COLUMN\s+)?.+\bNOT\s+NULL\b",
     re.IGNORECASE | re.DOTALL,
 )
+ADD_ACTION_RE = re.compile(r"\bADD\b.+\bNOT\s+NULL\b", re.IGNORECASE | re.DOTALL)
 DEFAULT_RE = re.compile(r"\bDEFAULT\b", re.IGNORECASE)
 CREATE_INDEX_RE = re.compile(r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b", re.IGNORECASE)
 CONCURRENTLY_RE = re.compile(r"\bCONCURRENTLY\b", re.IGNORECASE)
@@ -76,10 +86,47 @@ def strip_sql_comments_and_strings(sql: str) -> str:
                 else:
                     out.append("\n" if sql[i] == "\n" else " ")
                     i += 1
+        elif ch in '"`' and sql.find(ch, i + 1) != -1:
+            # Quoted identifier: keep the name readable, but make it one inert word.
+            end = sql.index(ch, i + 1)
+            out.append("_" + re.sub(r"[^\w\n]", "_", sql[i + 1 : end]) + "_")
+            i = end + 1
         else:
             out.append(ch)
             i += 1
     return "".join(out)
+
+
+def top_level(sql: str) -> str:
+    """Blank everything in nested parentheses, and stop at the one closing this level."""
+    out: list[str] = []
+    depth = 0
+    for ch in sql:
+        if ch == ")":
+            depth -= 1
+            if depth < 0:
+                break
+        out.append(" " if depth else ch)
+        if ch == "(":
+            depth += 1
+    return "".join(out)
+
+
+def has_unfiltered_dml(stmt: str) -> bool:
+    return any(not WHERE_RE.search(top_level(stmt[m.end() :])) for m in DML_RE.finditer(stmt))
+
+
+def adds_not_null_without_default(stmt: str) -> bool:
+    """Check each comma-separated ALTER TABLE action on its own."""
+    if not ADD_NOT_NULL_RE.search(stmt):
+        return False
+    start = 0
+    for idx in [i for i, ch in enumerate(top_level(stmt)) if ch == ","] + [len(stmt)]:
+        action = stmt[start:idx]
+        if ADD_ACTION_RE.search(action) and not DEFAULT_RE.search(action):
+            return True
+        start = idx + 1
+    return False
 
 
 def split_statements(cleaned_sql: str) -> list[tuple[int, str]]:
@@ -118,13 +165,13 @@ def audit_sql_text(rel_name: str, raw_sql: str) -> tuple[list[dict[str, object]]
         if MUTATING_RE.search(stmt):
             mutating_count += 1
 
-        if DROP_RE.search(stmt):
+        if DROP_RE.search(stmt) or ALTER_DROP_RE.search(stmt):
             findings.append({"file": rel_name, "line": line_no, "severity": "HIGH", "rule": "DROP_OBJECT", "snippet": sanitize(stmt, 110)})
         if TRUNCATE_RE.search(stmt):
             findings.append({"file": rel_name, "line": line_no, "severity": "HIGH", "rule": "TRUNCATE_TABLE", "snippet": sanitize(stmt, 110)})
-        if (DELETE_RE.search(stmt) or UPDATE_RE.search(stmt)) and not WHERE_RE.search(stmt):
+        if has_unfiltered_dml(stmt):
             findings.append({"file": rel_name, "line": line_no, "severity": "HIGH", "rule": "UNFILTERED_DML", "snippet": sanitize(stmt, 110)})
-        if ADD_NOT_NULL_RE.search(stmt) and not DEFAULT_RE.search(stmt):
+        if adds_not_null_without_default(stmt):
             findings.append({"file": rel_name, "line": line_no, "severity": "HIGH", "rule": "NOT_NULL_NO_DEFAULT", "snippet": sanitize(stmt, 110)})
         if CREATE_INDEX_RE.search(stmt) and not CONCURRENTLY_RE.search(stmt):
             findings.append({"file": rel_name, "line": line_no, "severity": "MEDIUM", "rule": "BLOCKING_INDEX", "snippet": sanitize(stmt, 110)})
