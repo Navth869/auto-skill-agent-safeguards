@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 SKILLS = ROOT / "skills"
 
@@ -180,3 +182,54 @@ def test_dep_pin_audit_rules_conflicts_and_malformed(tmp_path: Path) -> None:
     bad_dir.mkdir()
     (bad_dir / "package.json").write_text("{not valid json", encoding="utf-8")
     assert run_script("skills/dep-pin-audit/scripts/dep_pin_audit.py", ["--root", str(bad_dir)]).returncode == 2
+
+
+SQL_GUARD = "skills/sql-migration-guard/scripts/sql_migration_guard.py"
+
+
+def audit_sql(tmp_path: Path, sql: str) -> list[str]:
+    sql_file = tmp_path / "001.sql"
+    sql_file.write_text(sql, encoding="utf-8")
+    proc = run_script(SQL_GUARD, ["--path", str(sql_file), "--json"])
+    assert proc.returncode == 0, proc.stderr
+    return [f["rule"] for f in json.loads(proc.stdout)["findings"] if f["severity"] == "HIGH"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "rule"),
+    [
+        ("ALTER TABLE users DROP email;", "DROP_OBJECT"),
+        ("ALTER TABLE users DROP IF EXISTS email;", "DROP_OBJECT"),
+        ("SELECT 1 AS \"it's\"; DROP TABLE users;", "DROP_OBJECT"),
+        ("SELECT 1 AS `a--b`; DROP TABLE users;", "DROP_OBJECT"),
+        ("WITH x AS (SELECT 1) DELETE FROM users;", "UNFILTERED_DML"),
+        ("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d WHERE id = 1;", "UNFILTERED_DML"),
+        ("DO $$ BEGIN DELETE FROM users; END $$;", "UNFILTERED_DML"),
+        ("UPDATE users SET a = (SELECT b FROM t WHERE t.id = 1);", "UNFILTERED_DML"),
+        ('UPDATE users SET "where" = 1;', "UNFILTERED_DML"),
+        ("WITH x AS (SELECT 1) UPDATE public.users u SET a = 1;", "UNFILTERED_DML"),
+        ("ALTER TABLE u ADD COLUMN a int NOT NULL, ADD COLUMN b int DEFAULT 0;", "NOT_NULL_NO_DEFAULT"),
+    ],
+)
+def test_sql_migration_guard_catches_destructive_variants(tmp_path: Path, sql: str, rule: str) -> None:
+    assert audit_sql(tmp_path, sql) == [rule]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ALTER TABLE t DROP CONSTRAINT c;",
+        "ALTER TABLE t DROP  CONSTRAINT c;",
+        "ALTER TABLE t ALTER COLUMN c DROP NOT NULL;",
+        "ALTER TABLE t ALTER COLUMN c DROP DEFAULT;",
+        "ALTER TABLE t ADD COLUMN a numeric(10, 2) NOT NULL DEFAULT 0;",
+        "CREATE TABLE a (id int REFERENCES b ON DELETE CASCADE ON UPDATE SET NULL);",
+        "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1;",
+        "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 1;",
+        "WITH d AS (DELETE FROM a WHERE id = 1 RETURNING *) SELECT * FROM d;",
+        "DELETE FROM a WHERE id IN (SELECT id FROM b);",
+        "SELECT 1 AS \"drop table\"; UPDATE t SET a = 'x' WHERE id = 1;",
+    ],
+)
+def test_sql_migration_guard_ignores_safe_statements(tmp_path: Path, sql: str) -> None:
+    assert audit_sql(tmp_path, sql) == []
